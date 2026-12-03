@@ -147,10 +147,7 @@ func ParseStopTimes(path string) ([]StopTime, error) {
 	// 構造体から路線がドリーミントの部分だけを取り除く処理をして返す。
 	var stop_time_filtered []StopTime
 	for _, stopTime := range stopTimes {
-		if stopTime.TripId == "土日祝_17時55分_系統901" ||
-			stopTime.TripId == "平日_17時55分_系統901" ||
-			stopTime.TripId == "土日祝_19時20分_系統905" ||
-			stopTime.TripId == "平日_19時20分_系統905" {
+		if shouldExcludeStopTimeTrip(stopTime.TripId) {
 			continue
 		}
 		var h, m, s int
@@ -182,6 +179,20 @@ func ParseStopTimes(path string) ([]StopTime, error) {
 	}
 
 	return stop_time_filtered, nil
+}
+
+func shouldExcludeStopTimeTrip(tripID string) bool {
+	switch tripID {
+	case "平日_17時55分_系統901",
+		"土日祝_17時55分_系統901",
+		"年末・年始_17時55分_系統901",
+		"平日_19時20分_系統905",
+		"土日祝_19時20分_系統905",
+		"年末・年始_19時20分_系統905":
+		return true
+	default:
+		return false
+	}
 }
 
 type StopTimeGeom struct {
