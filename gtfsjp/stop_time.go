@@ -2,6 +2,10 @@ package gtfsjp
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/ITNS-LAB/gtfs-gorm/pkg/csvutil"
 	"gorm.io/datatypes"
 )
@@ -69,19 +73,6 @@ func ParseStopTimes(path string) ([]StopTime, error) {
 			return nil, fmt.Errorf("failed to get 'departure_time' at row %d: %w", i, err)
 		}
 
-		// stop_timeのhour out of rangeへの一時的な対処
-		/*
-			arrivalTime, err := df.GetTime(i, "arrival_time")
-			if err != nil {
-				return nil, fmt.Errorf("failed to get 'arrival_time' at row %d: %w", i, err)
-			}
-
-			departureTime, err := df.GetTime(i, "departure_time")
-			if err != nil {
-				return nil, fmt.Errorf("failed to get 'departure_time' at row %d: %w", i, err)
-			}
-		*/
-
 		stopId, err := df.GetString(i, "stop_id")
 		if err != nil {
 			return nil, fmt.Errorf("failed to get 'stop_id' at row %d: %w", i, err)
@@ -144,26 +135,24 @@ func ParseStopTimes(path string) ([]StopTime, error) {
 		})
 	}
 
-	// 構造体から路線がドリーミントの部分だけを取り除く処理をして返す。
+	// 24時以降の時刻を含む便は、時刻型への変換前に全行を除外する。
+	excludedTrips, err := excludedStopTimeTrips(stopTimes)
+	if err != nil {
+		return nil, err
+	}
 	var stop_time_filtered []StopTime
 	for _, stopTime := range stopTimes {
-		if stopTime.TripId == "土日祝_17時55分_系統901" ||
-			stopTime.TripId == "平日_17時55分_系統901" ||
-			stopTime.TripId == "土日祝_19時20分_系統905" ||
-			stopTime.TripId == "平日_19時20分_系統905" {
+		if _, excluded := excludedTrips[stopTime.TripId]; excluded {
 			continue
 		}
-		var h, m, s int
-		_, err := fmt.Sscanf(stopTime.ArrivalTime, "%d:%d:%d", &h, &m, &s)
+		arrival, _, err := parseGTFSStopTime(stopTime.ArrivalTime)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid arrival_time for trip %q: %w", stopTime.TripId, err)
 		}
-		arrival := datatypes.NewTime(h, m, s, 0)
-		_, err = fmt.Sscanf(stopTime.DepartureTime, "%d:%d:%d", &h, &m, &s)
+		departure, _, err := parseGTFSStopTime(stopTime.DepartureTime)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid departure_time for trip %q: %w", stopTime.TripId, err)
 		}
-		departure := datatypes.NewTime(h, m, s, 0)
 
 		stop_time_filtered = append(stop_time_filtered, StopTime{
 			TripId:            stopTime.TripId,
@@ -182,6 +171,52 @@ func ParseStopTimes(path string) ([]StopTime, error) {
 	}
 
 	return stop_time_filtered, nil
+}
+
+func excludedStopTimeTrips(stopTimes []StopTimeTemp) (map[string]struct{}, error) {
+	excluded := make(map[string]struct{})
+	for i, stopTime := range stopTimes {
+		_, arrivalAfter24, err := parseGTFSStopTime(stopTime.ArrivalTime)
+		if err != nil {
+			return nil, fmt.Errorf("invalid arrival_time at row %d: %w", i, err)
+		}
+		_, departureAfter24, err := parseGTFSStopTime(stopTime.DepartureTime)
+		if err != nil {
+			return nil, fmt.Errorf("invalid departure_time at row %d: %w", i, err)
+		}
+		if arrivalAfter24 || departureAfter24 {
+			excluded[stopTime.TripId] = struct{}{}
+		}
+	}
+	return excluded, nil
+}
+
+func parseGTFSStopTime(value string) (datatypes.Time, bool, error) {
+	hour, rest, ok := strings.Cut(value, ":")
+	if !ok || hour == "" {
+		return 0, false, fmt.Errorf("invalid time %q", value)
+	}
+	for _, digit := range hour {
+		if digit < '0' || digit > '9' {
+			return 0, false, fmt.Errorf("invalid time %q", value)
+		}
+	}
+	h, err := strconv.Atoi(hour)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid time %q: %w", value, err)
+	}
+	validatedValue := value
+	if h >= 24 {
+		validatedValue = "23:" + rest
+	}
+	parsed, err := time.Parse("15:04:05", validatedValue)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid time %q: %w", value, err)
+	}
+	if h >= 24 {
+		return 0, true, nil
+	}
+	return datatypes.NewTime(parsed.Hour(), parsed.Minute(), parsed.Second(), 0), false, nil
 }
 
 type StopTimeGeom struct {
@@ -204,91 +239,13 @@ func (StopTimeGeom) TableName() string {
 }
 
 func ParseStopTimesGeom(path string) ([]StopTimeGeom, error) {
-	// CSV を開く
-	df, err := csvutil.OpenCSV(path)
+	stopTimes, err := ParseStopTimes(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open stop_times CSV: %w", err)
+		return nil, err
 	}
-
-	// データを解析して StopTime 構造体のスライスを作成
-	var stopTimes []StopTimeGeom
-	for i := 0; i < len(df.Records); i++ {
-		tripId, err := df.GetString(i, "trip_id")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'trip_id' at row %d: %w", i, err)
-		}
-
-		arrivalTime, err := df.GetTime(i, "arrival_time")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'arrival_time' at row %d: %w", i, err)
-		}
-
-		departureTime, err := df.GetTime(i, "departure_time")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'departure_time' at row %d: %w", i, err)
-		}
-
-		stopId, err := df.GetString(i, "stop_id")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'stop_id' at row %d: %w", i, err)
-		}
-
-		stopSequence, err := df.GetInt(i, "stop_sequence")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'stop_sequence' at row %d: %w", i, err)
-		}
-
-		stopHeadsign, err := df.GetStringPtr(i, "stop_headsign")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'stop_headsign' at row %d: %w", i, err)
-		}
-
-		pickupType, err := df.GetIntPtr(i, "pickup_type")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'pickup_type' at row %d: %w", i, err)
-		}
-
-		dropOffType, err := df.GetIntPtr(i, "drop_off_type")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'drop_off_type' at row %d: %w", i, err)
-		}
-
-		continuousPickup, err := df.GetIntPtr(i, "continuous_pickup")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'continuous_pickup' at row %d: %w", i, err)
-		}
-
-		continuousDropOff, err := df.GetIntPtr(i, "continuous_drop_off")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'continuous_drop_off' at row %d: %w", i, err)
-		}
-
-		shapeDistTraveled, err := df.GetFloatPtr(i, "shape_dist_traveled")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'shape_dist_traveled' at row %d: %w", i, err)
-		}
-
-		timepoint, err := df.GetIntPtr(i, "timepoint")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'timepoint' at row %d: %w", i, err)
-		}
-
-		// StopTime 構造体を作成しリストに追加
-		stopTimes = append(stopTimes, StopTimeGeom{
-			TripId:            tripId,
-			ArrivalTime:       arrivalTime,
-			DepartureTime:     departureTime,
-			StopId:            stopId,
-			StopSequence:      stopSequence,
-			StopHeadsign:      stopHeadsign,
-			PickupType:        pickupType,
-			DropOffType:       dropOffType,
-			ContinuousPickup:  continuousPickup,
-			ContinuousDropOff: continuousDropOff,
-			ShapeDistTraveled: shapeDistTraveled,
-			Timepoint:         timepoint,
-		})
+	geomStopTimes := make([]StopTimeGeom, len(stopTimes))
+	for i, stopTime := range stopTimes {
+		geomStopTimes[i] = StopTimeGeom(stopTime)
 	}
-
-	return stopTimes, nil
+	return geomStopTimes, nil
 }
